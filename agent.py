@@ -27,8 +27,10 @@ If the prompt is bad, the agent will behave badly (infinite loops, wrong tools, 
 
 import requests
 import json
+import re
+import time
 from typing import List, Dict, Any, Optional
-from tool_parser import parse_and_execute_tool
+from tool_parser import extract_tool_calls, execute_tool
 
 
 class ReActAgent:
@@ -57,7 +59,8 @@ class ReActAgent:
         
         # This will be populated by run_agent()
         self.messages: List[Dict[str, str]] = []
-        self.max_iterations = 20  # Safeguard against infinite loops
+        self.max_iterations = 5  # Bound model requests
+        self.deadline = None
         self.iteration_count = 0
     
     def get_system_prompt(self) -> str:
@@ -100,8 +103,7 @@ Your job is to answer the user's question accurately using available tools.
 IMPORTANT - You MUST follow this format EXACTLY:
 
 To use a tool, format your response like this:
-- First, explain your reasoning
-- Then use a tool:
+- Output only a tool call in this format:
 
 Tool: <tool_name>
 Arguments: {{"arg1": "value1", "arg2": "value2"}}
@@ -117,11 +119,13 @@ Final Answer: <your answer>
 {get_tools_description()}
 
 IMPORTANT CONSTRAINTS:
-- Always show your reasoning before using a tool
+- Never include a Final Answer in the same response as a tool call.
+- Use the appropriate tool for recent earthquakes and paper searches before answering.
+- Never invent tool results.
 - If a tool fails, try a different approach - don't repeat failed tools
-- Be concise in your reasoning
+- Answer concisely using actual tool results.
 - Stop after you've answered the question (don't keep using tools)
-- Maximum 20 tool calls per query (to prevent infinite loops)
+- Maximum 5 model iterations per query.
 
 Let's get started!"""
     
@@ -152,7 +156,7 @@ Let's get started!"""
         payload = {
             "model": self.model,
             "messages": self.messages,
-            "temperature": 0.7,  # Some randomness helps with diverse tool use
+            "temperature": 0.2,  # Consistent formatting
             "max_tokens": 1000,  # Limit response size
         }
         
@@ -161,7 +165,7 @@ Let's get started!"""
                 self.base_url,
                 headers=headers,
                 json=payload,
-                timeout=30
+                timeout=max(1, min(20, self.deadline - time.monotonic())) if self.deadline else 20
             )
             response.raise_for_status()
             
@@ -174,119 +178,85 @@ Let's get started!"""
             raise Exception(f"Unexpected API response format: {str(e)}")
     
     def run_agent(self, user_query: str) -> str:
-        """
-        Run the ReAct agent loop until it produces a final answer.
-        
-        THE LOOP (simplified):
-            while not done:
-                1. response = LLM(system_prompt + messages)
-                2. tool_result = parse_and_execute_tool(response)
-                3. if tool_result: add to messages and continue
-                4. if "Final Answer" in response: return answer and stop
-        
-        This loop is POWERFUL because:
-        - Agent can chain tools together
-        - Each tool result informs the next action
-        - Agent can recover from mistakes
-        
-        Args:
-            user_query: The user's question
-        
-        Returns:
-            The agent's final answer
-        """
-        
-        # Initialize messages with system prompt
+        """Execute tools before answering; bound retries and request duration."""
         self.messages = [
-            {
-                "role": "system",
-                "content": self.get_system_prompt()
-            },
-            {
-                "role": "user",
-                "content": user_query
-            }
+            {"role": "system", "content": self.get_system_prompt()},
+            {"role": "user", "content": user_query},
         ]
         self.iteration_count = 0
-        
-        print(f"\n{'='*70}")
-        print(f"STARTING REACT AGENT LOOP")
-        print(f"{'='*70}")
-        print(f"User Query: {user_query}\n")
-        
-        # Main loop
-        while self.iteration_count < self.max_iterations:
+        self.deadline = time.monotonic() + 65
+        query = user_query.lower()
+        required_tool = None
+        if "earthquake" in query and re.search(r"\b(recent|latest|today|show|find|list|current)\b", query):
+            required_tool = "get_recent_earthquakes"
+        elif ("paper" in query or "arxiv" in query) and re.search(r"\b(find|search|recent|latest|show|list)\b", query):
+            required_tool = "search_arxiv"
+
+        observed = set()
+        attempted = set()
+        format_retries = 0
+
+        while self.iteration_count < self.max_iterations and time.monotonic() < self.deadline:
             self.iteration_count += 1
-            print(f"\n--- ITERATION {self.iteration_count} ---")
-            
-            # STEP 1: Get LLM response
-            print("Calling LLM...")
+            print(f"--- ITERATION {self.iteration_count} ---", flush=True)
             try:
-                llm_response = self.call_openrouter()
-            except Exception as e:
-                return f"ERROR: {str(e)}"
-            
-            print(f"\nLLM Response:\n{llm_response}\n")
-            
-            # STEP 2: Check if agent is done
-            if "Final Answer:" in llm_response:
-                # Extract the final answer
-                answer = llm_response.split("Final Answer:")[-1].strip()
-                print(f"{'='*70}")
-                print(f"AGENT COMPLETE")
-                print(f"{'='*70}")
-                return answer
-            
-            # STEP 3: Parse and execute tool call
-            print("Parsing for tool calls...")
-            tool_result, parse_error = parse_and_execute_tool(llm_response)
-            
-            # STEP 4: Handle tool execution
+                response = self.call_openrouter()
+            except Exception as exc:
+                print(f"OpenRouter request failed: {exc}", flush=True)
+                return "The AI service could not complete the request. Please try again."
+            response = (response or "").strip()
+            # Tool calls take priority over premature final answers.
+            call, parse_error = extract_tool_calls(response)
             if parse_error:
-                # Tool parsing or execution failed
-                print(f"ERROR: {parse_error}")
-                
-                # Add error message to conversation so agent can learn
-                self.messages.append({
-                    "role": "assistant",
-                    "content": llm_response
-                })
-                self.messages.append({
-                    "role": "user",
-                    "content": f"Error: {parse_error}\n\nPlease fix this error and try again."
-                })
-            
-            elif tool_result is None:
-                # No tool call detected
-                print("No tool call detected. Adding response to context...")
-                
-                # Sometimes agent just wants to reason
-                # Add response to messages and continue
-                self.messages.append({
-                    "role": "assistant",
-                    "content": llm_response
-                })
-                self.messages.append({
-                    "role": "user",
-                    "content": "Continue. Either use a tool or provide the Final Answer."
-                })
-            
-            else:
-                # Tool executed successfully
-                print(f"Tool Result: {json.dumps(tool_result, indent=2)}")
-                
-                # Add the LLM response and tool result to messages
-                self.messages.append({
-                    "role": "assistant",
-                    "content": llm_response
-                })
-                self.messages.append({
-                    "role": "user",
-                    "content": f"Tool Result:\n{json.dumps(tool_result, indent=2)}"
-                })
-        
-        # If we get here, we hit the iteration limit
-        return f"ERROR: Reached maximum iterations ({self.max_iterations}). Agent got stuck in a loop."
+                if format_retries >= 1:
+                    return "I could not interpret the requested tool call. Please try again."
+                format_retries += 1
+                self.messages.extend([
+                    {"role": "assistant", "content": response},
+                    {"role": "user", "content": f"Invalid tool call: {parse_error}. Return one valid Tool and Arguments block."},
+                ])
+                continue
+            if call:
+                signature = (call.tool_name, json.dumps(call.arguments, sort_keys=True))
+                if signature in attempted:
+                    return "The same tool request was repeated without progress. Please try again."
+                attempted.add(signature)
+                if self.deadline - time.monotonic() < 14:
+                    break
+                print(f"Executing tool: {call.tool_name}", flush=True)
+                result, error = execute_tool(call)
+                if error:
+                    result = {"success": False, "error": error}
+                print(f"Tool Result: {json.dumps(result)}", flush=True)
+                if isinstance(result, dict) and result.get("success") is True:
+                    observed.add(call.tool_name)
+                elif call.tool_name == required_tool:
+                    return f"The {call.tool_name} tool failed to retrieve data. Please try again later."
+                self.messages.extend([
+                    {"role": "assistant", "content": f"Tool: {call.tool_name}\nArguments: {json.dumps(call.arguments)}"},
+                    {"role": "user", "content": f"Tool Result:\n{json.dumps(result)}\nUse this actual result to answer. Do not invent data."},
+                ])
+                continue
+
+            if required_tool and required_tool not in observed:
+                if format_retries >= 1:
+                    return "I could not retrieve verified results using the required tool. Please try again."
+                format_retries += 1
+                self.messages.extend([
+                    {"role": "assistant", "content": response},
+                    {"role": "user", "content": f"Use {required_tool} first. Return only Tool: and Arguments: with valid JSON."},
+                ])
+                continue
+            if response:
+                # Accept ordinary answers without an exact marker; do not loop.
+                answer = re.sub(r"^\s*\*{0,2}Final Answer\s*:\s*\*{0,2}\s*", "", response, flags=re.I)
+                return answer.strip() or "The AI returned an empty answer. Please try again."
+            if format_retries >= 1:
+                return "The AI returned no answer. Please try again."
+            format_retries += 1
+            self.messages.append({"role": "user", "content": "Return a concise answer or one valid tool call."})
+
+        return "The request reached its processing limit. Please try a simpler question."
 
 
 def create_agent(api_key: Optional[str] = None) -> ReActAgent:

@@ -66,23 +66,26 @@ def extract_tool_calls(text: str) -> Tuple[Optional[ToolCall], str]:
         - If parsing failed: (None, error_message)
     """
     
-    # Pattern 1: Look for "Tool: <name>\nArguments: <json>"
-    tool_pattern = r"Tool:\s*(\w+)\s*\n\s*Arguments:\s*({.*?})"
-    matches = re.findall(tool_pattern, text, re.DOTALL)
-    
+    # Allow Markdown emphasis/fences and parse JSON without truncating nested objects.
+    pattern = r"(?im)^\s*\*{0,2}Tool\s*:\s*\*{0,2}\s*`?(\w+)`?\*{0,2}\s*$"
+    matches = list(re.finditer(pattern, text))
     if not matches:
-        # No tool call found - agent might be done or just reasoning
+        if re.search(r"(?im)^\s*\*{0,2}Tool\s*\*{0,2}\s*:", text):
+            return None, "Malformed Tool block"
         return None, ""
-    
-    # Get the LAST tool call (in case there are multiple)
-    tool_name, args_json = matches[-1]
-    
-    # FAILURE MODE 1: Invalid JSON
+    match = matches[-1]
+    tool_name = match.group(1)
+    arguments_match = re.search(r"(?im)^\s*\*{0,2}Arguments\s*:\s*\*{0,2}\s*(?:```(?:json)?\s*)?", text[match.end():])
+    if not arguments_match:
+        return None, "Missing Arguments block"
+    remainder = text[match.end():][arguments_match.end():].lstrip()
     try:
-        arguments = json.loads(args_json)
+        arguments, _ = json.JSONDecoder().raw_decode(remainder)
+        if not isinstance(arguments, dict):
+            return None, "Tool arguments must be a JSON object"
     except json.JSONDecodeError as e:
-        return None, f"Invalid JSON in tool arguments: {str(e)}"
-    
+        return None, f"Invalid JSON in tool arguments: {e}"
+
     # FAILURE MODE 2: Misspelled tool name
     if tool_name not in TOOLS:
         available = ", ".join(TOOLS.keys())
