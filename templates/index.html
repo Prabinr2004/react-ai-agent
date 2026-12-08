@@ -346,13 +346,21 @@
                 },
                 body: JSON.stringify({ message: message })
             })
-            .then(response => {
-                if (!response.ok) {
-                    return response.json().then(err => {
-                        throw new Error(err.error || 'Server error');
-                    });
+            .then(async response => {
+                const raw = await response.text();
+                let data;
+                try {
+                    data = JSON.parse(raw);
+                } catch {
+                    throw new Error(`Server returned a non-JSON response (HTTP ${response.status}). Check the Render logs for the underlying error.`);
                 }
-                return response.json();
+                if (!response.ok) {
+                    throw new Error(data?.error || `Server error (HTTP ${response.status})`);
+                }
+                if (!data || typeof data !== 'object') {
+                    throw new Error('Unexpected server response.');
+                }
+                return data;
             })
             .then(data => {
                 // Remove loading indicator

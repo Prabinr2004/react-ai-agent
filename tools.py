@@ -102,7 +102,7 @@ def get_recent_earthquakes(region: str = "US") -> Dict[str, Any]:
         # USGS Earthquake Hazards API
         response = requests.get(
             "https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson",
-            timeout=5
+            timeout=12
         )
         response.raise_for_status()
         
@@ -162,18 +162,21 @@ def search_arxiv(query: str, max_results: str = "5") -> Dict[str, Any]:
         dict with list of papers including title, authors, abstract
     """
     try:
-        max_results = int(max_results) if max_results.isdigit() else 5
+        try:
+            max_results = max(1, min(10, int(max_results)))
+        except (ValueError, TypeError, OverflowError):
+            max_results = 5
         
         # arXiv API endpoint
         response = requests.get(
-            "http://export.arxiv.org/api/query",
+            "https://export.arxiv.org/api/query",
             params={
                 "search_query": f"all:{query}",
                 "max_results": max_results,
                 "sortBy": "submittedDate",
                 "sortOrder": "descending"
             },
-            timeout=5
+            timeout=12
         )
         response.raise_for_status()
         
