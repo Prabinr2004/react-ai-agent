@@ -29,6 +29,7 @@ import requests
 import json
 import re
 import time
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from tool_parser import extract_tool_calls, execute_tool
 
@@ -99,6 +100,10 @@ class ReActAgent:
         return f"""You are a helpful AI assistant with access to tools.
 
 Your job is to answer the user's question accurately using available tools.
+
+Current date (UTC): {datetime.now(timezone.utc).date().isoformat()}.
+Use this runtime date rather than your training-data cutoff when interpreting dates.
+For arXiv results, preserve the publication dates and identifiers returned by the tool. Do not reject a result as future-dated unless its date is later than the current UTC date. Distinguish preprints from peer-reviewed publications.
 
 IMPORTANT - You MUST follow this format EXACTLY:
 

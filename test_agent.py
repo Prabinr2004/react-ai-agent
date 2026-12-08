@@ -5,6 +5,13 @@ from tool_parser import extract_tool_calls
 
 
 class AgentControlFlowTests(unittest.TestCase):
+    def test_prompt_includes_current_utc_date(self):
+        from datetime import datetime, timezone
+        today = datetime.now(timezone.utc).date().isoformat()
+        prompt = ReActAgent("test").get_system_prompt()
+        self.assertIn("Current date (UTC): " + today, prompt)
+        self.assertIn("preserve the publication dates", prompt)
+
     def test_tool_precedes_premature_final_answer(self):
         agent = ReActAgent("test")
         replies = [
